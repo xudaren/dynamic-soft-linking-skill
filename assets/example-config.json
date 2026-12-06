@@ -1,0 +1,10 @@
+{
+  "destination": "../../example-workspace",
+  "sources": [
+    "../engineering-team/meta-skills/create-skill",
+    {
+      "path": "../engineering-team/meta-skills/spatio-temporal-analysis",
+      "name": "spatio-temporal-analysis"
+    }
+  ]
+}

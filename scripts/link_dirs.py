@@ -16,7 +16,7 @@
     source_base  可选；sources 相对路径的基准：
                  destination（默认，相对目的目录）或 config（相对配置文件所在目录）
     sources      源目录列表；元素为路径字符串，或 {"path": ..., "name": ...}
-                 name 缺省取源目录名
+                 name 缺省取配置源路径的最后一段（不跟随符号链接）
 """
 
 import argparse
@@ -213,7 +213,11 @@ def build_plan(config_path):
             continue
 
         try:
-            source = Path(os.path.expanduser(raw_path.strip()))
+            source_arg = Path(os.path.expanduser(raw_path.strip()))
+            default_name = source_arg.name
+            if default_name in ("", ".", ".."):
+                default_name = None
+            source = source_arg
             if not source.is_absolute():
                 if source_base == "config":
                     source = config_path.parent / source
@@ -227,7 +231,7 @@ def build_plan(config_path):
         name = (
             raw_name.strip()
             if isinstance(raw_name, str) and raw_name.strip()
-            else source.name
+            else (default_name or source.name)
         )
         name_problems = validate_name(name)
         if name_problems:

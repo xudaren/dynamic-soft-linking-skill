@@ -3,13 +3,18 @@
 """按 JSON 配置把多个分散目录软链接到同一目的目录。
 
 用法:
-    python link_dirs.py <配置文件> [--dry-run]
+    python link_dirs.py <配置文件> [--dry-run] [--remove-orphans]
 
 退出码:
-    0  成功（预演无冲突，或链接已全部创建/跳过）
+    0  成功（预演无冲突，或链接已全部创建/跳过且无删除失败）
     1  配置缺失、JSON 无效或校验失败；未修改文件系统
-    2  创建链接时出错；可能已部分创建
-    3  用法错误（缺少配置文件参数或未知选项）
+    2  创建或删除链接时出错；可能已部分修改
+    3  用法错误（缺少配置文件参数、未知选项或选项冲突）
+
+遗留动态链接:
+    预演与执行都会扫描目的目录顶层，上报名称不在当前配置 sources 内的
+    符号链接或 Windows 目录联接；普通文件与普通目录不扫描、不删除。
+    只有显式传入 --remove-orphans 才删除这些链接，且只移除链接本身。
 
 配置字段:
     destination  目的目录；相对路径相对配置文件所在目录解析
@@ -24,9 +29,10 @@ import json
 import locale
 import os
 import platform
+import stat
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 EXAMPLE_CONFIG = (
@@ -39,6 +45,8 @@ WINDOWS_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL"}
 WINDOWS_RESERVED_NAMES.update("COM%d" % i for i in range(1, 10))
 WINDOWS_RESERVED_NAMES.update("LPT%d" % i for i in range(1, 10))
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+MOUNT_POINT_REPARSE_TAG = 0xA0000003
+SYMLINK_REPARSE_TAG = 0xA000000C
 
 
 @dataclass
@@ -52,11 +60,20 @@ class Entry:
 
 
 @dataclass
+class OrphanLink:
+    name: str
+    path: Path
+    target: str
+    link_type: str
+
+
+@dataclass
 class Plan:
     config_path: Path
     destination: Path
     entries: list
     source_base: str = "destination"
+    orphans: list = field(default_factory=list)
 
 
 class UsageParser(argparse.ArgumentParser):
@@ -96,6 +113,28 @@ def same_target(link_path, source):
         return False
 
 
+def is_dynamic_link(path):
+    """是否为动态链接（符号链接或 Windows 目录联接），不跟随链接。"""
+    try:
+        if os.path.islink(str(path)):
+            return True
+    except OSError:
+        pass
+    if platform.system() == "Windows":
+        try:
+            st = os.lstat(str(path))
+        except OSError:
+            return False
+        attrs = getattr(st, "st_file_attributes", 0)
+        if not attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        tag = getattr(st, "st_reparse_tag", None)
+        if tag is not None:
+            return tag in (MOUNT_POINT_REPARSE_TAG, SYMLINK_REPARSE_TAG)
+        return stat.S_ISDIR(st.st_mode)
+    return False
+
+
 def existing_link_type(path):
     """既有目录链接的实际类型（符号链接或 Windows 目录联接）。"""
     try:
@@ -111,6 +150,56 @@ def existing_link_type(path):
         if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
             return "目录联接 junction"
     return "未知类型"
+
+
+def link_target(path):
+    """读取链接指向，用于向使用者上报；读取失败时不抛错。"""
+    try:
+        target = os.readlink(str(path))
+    except OSError:
+        try:
+            return os.path.realpath(str(path))
+        except OSError:
+            return "（目标不可读）"
+    if target.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + target[8:]
+    if target.startswith("\\\\?\\"):
+        return target[4:]
+    return target
+
+
+def name_key(name):
+    if platform.system() in ("Windows", "Darwin"):
+        return name.casefold()
+    return name
+
+
+def find_orphans(destination, managed_names):
+    """扫描目的目录顶层，找出不在当前配置内的动态链接；其他目录与文件不处理。"""
+    if not destination.is_dir():
+        return [], []
+    managed = {name_key(name) for name in managed_names}
+    try:
+        children = list(destination.iterdir())
+    except OSError as exc:
+        return [], [
+            "无法扫描目的目录以检查遗留动态链接：%s；请检查目录权限" % exc
+        ]
+    orphans = []
+    for child in sorted(children, key=lambda path: path.name.casefold()):
+        if name_key(child.name) in managed:
+            continue
+        if not is_dynamic_link(child):
+            continue
+        orphans.append(
+            OrphanLink(
+                name=child.name,
+                path=child,
+                target=link_target(child),
+                link_type=existing_link_type(child),
+            )
+        )
+    return orphans, []
 
 
 def validate_name(name):
@@ -363,10 +452,14 @@ def build_plan(config_path):
         else:
             seen[key] = index
 
-    return Plan(config_path, destination, entries, source_base), errors
+    orphans, orphan_errors = find_orphans(
+        destination, [entry.name for entry in entries]
+    )
+    errors.extend(orphan_errors)
+    return Plan(config_path, destination, entries, source_base, orphans), errors
 
 
-def print_plan(plan, dry_run):
+def print_plan(plan, dry_run, remove_orphans=False):
     counts = {"create": 0, "skip": 0, "conflict": 0}
     for entry in plan.entries:
         counts[entry.status] = counts.get(entry.status, 0) + 1
@@ -398,6 +491,24 @@ def print_plan(plan, dry_run):
             "  [%s] %s <- %s%s"
             % (labels.get(entry.status, entry.status), entry.name, entry.source, suffix)
         )
+    if plan.orphans:
+        if dry_run:
+            orphan_note = "预演不删除"
+        elif remove_orphans:
+            orphan_note = "将删除"
+        else:
+            orphan_note = "未删除，确认后可用 --remove-orphans 删除"
+        print(
+            "遗留动态链接: %d 个（不在当前配置中；%s）"
+            % (len(plan.orphans), orphan_note)
+        )
+        for orphan in plan.orphans:
+            print(
+                "  [遗留] %s -> %s（%s）"
+                % (orphan.name, orphan.target, orphan.link_type)
+            )
+    else:
+        print("遗留动态链接: 0 个（不在当前配置中）")
 
 
 def print_errors(errors):
@@ -449,7 +560,21 @@ def create_directory_link(link_path, source):
     return "符号链接"
 
 
-def execute(plan):
+def remove_dynamic_link(path):
+    """只删除动态链接本身，不跟随、不递归，不触碰目标内容。"""
+    if not is_dynamic_link(path):
+        raise OSError("不是动态链接，拒绝删除：%s" % path)
+    if platform.system() == "Windows":
+        try:
+            os.unlink(str(path))
+            return
+        except OSError:
+            os.rmdir(str(path))
+            return
+    os.unlink(str(path))
+
+
+def execute(plan, remove_orphans=False):
     try:
         plan.destination.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -488,7 +613,36 @@ def execute(plan):
         created += 1
         print("[已创建] %s <- %s（%s）" % (entry.name, entry.source, method))
 
-    print("结果: 创建 %d / 跳过 %d / 失败 %d" % (created, skipped, failed))
+    removed = 0
+    if remove_orphans:
+        for orphan in plan.orphans:
+            try:
+                remove_dynamic_link(orphan.path)
+            except OSError as exc:
+                failed += 1
+                print(
+                    "[删除失败] %s（%s）：%s"
+                    % (orphan.name, orphan.link_type, exc),
+                    file=sys.stderr,
+                )
+                continue
+            if os.path.lexists(str(orphan.path)):
+                failed += 1
+                print(
+                    "[删除失败] %s 删除后仍存在" % orphan.name,
+                    file=sys.stderr,
+                )
+                continue
+            removed += 1
+            print(
+                "[已删除] %s -> %s（%s）"
+                % (orphan.name, orphan.target, orphan.link_type)
+            )
+
+    print(
+        "结果: 创建 %d / 跳过 %d / 删除遗留 %d / 失败 %d"
+        % (created, skipped, removed, failed)
+    )
     return 0 if failed == 0 else 2
 
 
@@ -500,20 +654,27 @@ def main(argv=None):
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="只校验配置并输出链接计划，不创建任何链接",
+        help="只校验配置并输出链接计划，不创建或删除任何链接",
+    )
+    parser.add_argument(
+        "--remove-orphans",
+        action="store_true",
+        help="删除目的目录中不在当前配置内的遗留动态链接（须先经使用者允许）",
     )
     args = parser.parse_args(argv)
 
     if not args.config:
         print("未指定配置文件路径。", file=sys.stderr)
         print(
-            "用法: python link_dirs.py <配置文件> [--dry-run]",
+            "用法: python link_dirs.py <配置文件> [--dry-run] [--remove-orphans]",
             file=sys.stderr,
         )
         hint = example_hint()
         if hint:
             print(hint, file=sys.stderr)
         return 3
+    if args.dry_run and args.remove_orphans:
+        parser.error("--dry-run 与 --remove-orphans 不能同时使用")
 
     try:
         config_path = Path(os.path.expanduser(args.config)).resolve()
@@ -533,16 +694,18 @@ def main(argv=None):
     if args.dry_run:
         print_plan(plan, dry_run=True)
         print(
-            "预演完成: 将创建 %d 个链接，跳过 %d 个；未做任何修改"
+            "预演完成: 将创建 %d 个链接，跳过 %d 个，遗留动态链接 %d 个"
+            "（预演不删除）；未做任何修改"
             % (
                 sum(1 for entry in plan.entries if entry.status == "create"),
                 sum(1 for entry in plan.entries if entry.status == "skip"),
+                len(plan.orphans),
             )
         )
         return 0
 
-    print_plan(plan, dry_run=False)
-    return execute(plan)
+    print_plan(plan, dry_run=False, remove_orphans=args.remove_orphans)
+    return execute(plan, remove_orphans=args.remove_orphans)
 
 
 if __name__ == "__main__":
